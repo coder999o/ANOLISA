@@ -64,6 +64,11 @@ Use HTTPS for remote endpoints. HTTP is accepted only for loopback hosts such
 as `localhost`, `127.0.0.1`, or `::1`. A server must define exactly one of
 `command` and `url`.
 
+When a server falls back to legacy HTTP+SSE, cosh reads complete events in
+order even if they arrive together. A heartbeat or server request before a
+tool result does not require another SSE chunk to deliver that result.
+Incomplete events still wait for more data.
+
 ## Trust a stdio server
 
 A local stdio server is code that runs at session startup, so cosh starts it

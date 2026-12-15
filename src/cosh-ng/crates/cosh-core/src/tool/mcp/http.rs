@@ -675,18 +675,7 @@ impl LegacyHttpConnection {
 
     async fn next_event(&mut self) -> Result<(Option<String>, String), String> {
         loop {
-            let chunk = self
-                .sse_stream
-                .next()
-                .await
-                .ok_or_else(|| "legacy MCP SSE stream closed".to_string())??;
-            if self.line.len() + chunk.len() > MAX_MCP_MESSAGE_BYTES {
-                return Err(format!(
-                    "legacy MCP SSE response exceeds maximum size of {MAX_MCP_MESSAGE_BYTES} bytes"
-                ));
-            }
-            self.line.extend_from_slice(&chunk);
-
+            // One chunk can contain several events. The server may stay idle after the last one.
             while let Some(newline) = self.line.iter().position(|byte| *byte == b'\n') {
                 let mut line: Vec<u8> = self.line.drain(..=newline).collect();
                 line.pop();
@@ -716,6 +705,18 @@ impl LegacyHttpConnection {
                     self.event_data.push(data.to_string());
                 }
             }
+
+            let chunk = self
+                .sse_stream
+                .next()
+                .await
+                .ok_or_else(|| "legacy MCP SSE stream closed".to_string())??;
+            if self.line.len() + chunk.len() > MAX_MCP_MESSAGE_BYTES {
+                return Err(format!(
+                    "legacy MCP SSE response exceeds maximum size of {MAX_MCP_MESSAGE_BYTES} bytes"
+                ));
+            }
+            self.line.extend_from_slice(&chunk);
         }
     }
 
@@ -1278,8 +1279,82 @@ mod tests {
         server.await.unwrap();
     }
 
+    fn legacy_stream<const N: usize>(chunks: [Vec<u8>; N]) -> LegacyHttpConnection {
+        let endpoint = reqwest::Url::parse("http://127.0.0.1/mcp").unwrap();
+        LegacyHttpConnection {
+            client: reqwest::Client::new(),
+            sse_endpoint: endpoint.clone(),
+            post_endpoint: endpoint,
+            server_name: "test".into(),
+            bearer_token: None,
+            oauth_credentials: None,
+            sse_stream: Box::pin(futures::stream::iter(chunks.map(Ok))),
+            line: Vec::new(),
+            event_data: Vec::new(),
+            event_name: None,
+            next_request_id: 1,
+            workspace_root: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_endpoint_after_heartbeat_does_not_wait_for_another_chunk() {
+        use futures::FutureExt;
+
+        let mut connection = legacy_stream([
+            b": heartbeat\r\n\r\nevent: endpoint\r\ndata: /messages\r\n\r\n".to_vec(),
+        ]);
+        connection.sse_stream = Box::pin(connection.sse_stream.chain(futures::stream::pending()));
+        let endpoint = connection
+            .read_post_endpoint()
+            .now_or_never()
+            .expect("the endpoint is already buffered")
+            .unwrap();
+        assert_eq!(endpoint.as_str(), "http://127.0.0.1/messages");
+    }
+
+    #[tokio::test]
+    async fn legacy_stream_drains_complete_events_before_eof_but_not_partial_data() {
+        let mut connection = legacy_stream([
+            b"event: message\ndata: first\n\nevent: message\nda".to_vec(),
+            b"ta: second\n\nevent: message\ndata: third\n\ndata: unfinished\n".to_vec(),
+        ]);
+        for expected in ["first", "second", "third"] {
+            let (event, data) = connection.next_event().await.unwrap();
+            assert_eq!(event.as_deref(), Some("message"));
+            assert_eq!(data, expected);
+        }
+        assert_eq!(
+            connection.next_event().await.unwrap_err(),
+            "legacy MCP SSE stream closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_stream_limits_partial_lines_across_chunks() {
+        let mut connection = legacy_stream([
+            b": heartbeat\n\ndata: ".to_vec(),
+            vec![b'x'; MAX_MCP_MESSAGE_BYTES],
+        ]);
+        connection.next_event().await.unwrap();
+        assert!(connection
+            .next_event()
+            .await
+            .unwrap_err()
+            .contains("exceeds maximum size"));
+    }
+
     #[tokio::test]
     async fn falls_back_to_legacy_http_sse_transport() {
+        check_legacy_discovery(false).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_discovery_answers_ping_and_reads_the_buffered_tool_list() {
+        check_legacy_discovery(true).await;
+    }
+
+    async fn check_legacy_discovery(coalesce_reply: bool) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1325,11 +1400,14 @@ mod tests {
             let (_, _, message) = read_request(&mut post_reader).await;
             assert_eq!(message.unwrap()["method"], "tools/list");
             write_response(&mut post_writer, "202 Accepted", None, None, "").await;
-            write_sse_chunk(
-                &mut sse_writer,
-                "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n\n",
-            )
-            .await;
+            let ping =
+                "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n\n";
+            let reply = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]}}\n\n";
+            if coalesce_reply {
+                write_sse_chunk(&mut sse_writer, &format!("{ping}{reply}")).await;
+            } else {
+                write_sse_chunk(&mut sse_writer, ping).await;
+            }
 
             let (method, _, message) = read_request(&mut post_reader).await;
             assert_eq!(method, "POST");
@@ -1338,11 +1416,9 @@ mod tests {
                 json!({"jsonrpc": "2.0", "id": 2, "result": {}})
             );
             write_response(&mut post_writer, "202 Accepted", None, None, "").await;
-            write_sse_chunk(
-                &mut sse_writer,
-                "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]}}\n\n",
-            )
-            .await;
+            if !coalesce_reply {
+                write_sse_chunk(&mut sse_writer, reply).await;
+            }
         });
 
         let config = McpServerConfig {

@@ -54,6 +54,10 @@ bearer_token = "${SEARCH_MCP_TOKEN}"
 
 远程 endpoint 使用 HTTPS。只有 `localhost`、`127.0.0.1` 或 `::1` 等 loopback 主机允许 HTTP。每个 server 必须且只能设置 `command` 或 `url` 之一。
 
+回退到旧版 HTTP+SSE 时，cosh 会按顺序处理一次收到的多个完整事件。
+即使工具结果前面有心跳或服务端请求，也无需等待下一个 SSE 数据块就能读取结果。
+不完整的事件仍会等待后续数据。
+
 ## 信任 stdio server
 
 本地 stdio server 是在会话启动时运行的代码，因此 cosh 只有在你显式信任后才启动它。新配置的 stdio server 会标记为待信任，在信任之前不会自动启动。远程 HTTP server 不运行本地代码，不受此门控。
